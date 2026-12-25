@@ -1,6 +1,6 @@
 {
   "name": "@bendenoz/node-red-smartcharge-monitor",
-  "version": "1.0.7",
+  "version": "1.1.0",
   "description": "Node-RED custom node for monitoring and optimizing battery charging. Charge your bike and power bank up to 85%.",
   "repository": {
     "url": "git+ssh://git@github.com/bendenoz/node-red-contrib-smartcharge-monitor.git"
