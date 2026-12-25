@@ -201,25 +201,56 @@ describe("Monitor Node", () => {
     node.closeCallback();
   });
 
-  it("should stop predict-only ticks when extrapolated power reaches <= 0", () => {
+  it("should stop predict-only ticks when extrapolated power reaches <= 0 and restore corrected state", () => {
     nodeInit(RED);
     const Monitor = RED.nodes.registerType.mock.calls[0][1];
-    Monitor.call(node, { cutoff: 82 });
+    Monitor.call(node, { cutoff: 100, chargerEfficiency: 1 });
 
+    // Steep exponential decay at 1 s cadence (each step < 8% so no Mahalanobis reset)
     let t = 0;
-    for (let i = 0; i < 6; i++) {
-      t += 20000;
+    for (let i = 0; i <= 15; i++) {
+      t += 1000;
       jest.setSystemTime(new Date(startTime + t));
-      node.inputCallback({ payload: 50 }, send, done);
+      node.inputCallback(
+        { payload: 50 * Math.exp(-0.08 * i) },
+        send,
+        done
+      );
     }
-    // Rapidly steep decay (< 20% jump) so k is high and linear extrapolation crosses 0 within < 30s
-    t += 20000;
-    jest.setSystemTime(new Date(startTime + t));
-    node.inputCallback({ payload: 41 }, send, done);
+    const callsAtSilence = send.mock.calls.length;
 
     jest.advanceTimersByTime(30000);
-    const emittedPwrs = send.mock.calls.map(([msgs]) => msgs[0] && msgs[0].payload);
-    expect(emittedPwrs.every((p) => p === undefined || p > 0)).toBe(true);
+    const predictCalls = send.mock.calls.slice(callsAtSilence);
+    // Must stop before the full 30 s (~5 ticks) and never emit <= 0
+    expect(predictCalls.length).toBeGreaterThan(0);
+    expect(predictCalls.length).toBeLessThan(5);
+    expect(
+      predictCalls.every(([msgs]) => msgs[0] && msgs[0].payload > 0)
+    ).toBe(true);
+
+    // Subsequent positive sample must NOT fire a spurious "Start detected"
+    const startCountBefore = node.log.mock.calls.filter(
+      ([m]) => m === "Start detected"
+    ).length;
+    t += 30000;
+    jest.setSystemTime(new Date(startTime + t));
+    node.inputCallback({ payload: 10 }, send, done);
+    const startCountAfter = node.log.mock.calls.filter(
+      ([m]) => m === "Start detected"
+    ).length;
+    expect(startCountAfter).toBe(startCountBefore);
+
+    // And a later Stop (0 W) must preserve accumulated energy (not drop via negative predVal)
+    const statusBeforeStop =
+      node.status.mock.calls[node.status.mock.calls.length - 1][0];
+    const whBeforeStop = parseFloat(statusBeforeStop.text.match(/([\d.]+)\s*Wh/)[1]);
+    t += 2000;
+    jest.setSystemTime(new Date(startTime + t));
+    node.inputCallback({ payload: 0 }, send, done);
+    const statusAtStop =
+      node.status.mock.calls[node.status.mock.calls.length - 1][0];
+    const whAtStop = parseFloat(statusAtStop.text.match(/([\d.]+)\s*Wh/)[1]);
+    expect(whAtStop).toBeGreaterThanOrEqual(whBeforeStop);
 
     node.closeCallback();
   });
@@ -782,5 +813,211 @@ describe("Monitor Node", () => {
     expect(lastStatus.text).toContain("total 10.0 Wh");
 
     node.closeCallback();
+  });
+
+  it("should not inflate maxPwr or localPeak from predict-only upward ramp extrapolation", () => {
+    const runRamp = (withPredictTicks) => {
+      const n = {
+        log: jest.fn(),
+        status: jest.fn(),
+        send: jest.fn(),
+        on: jest.fn((event, callback) => {
+          if (event === "input") n.inputCallback = callback;
+          else if (event === "close") n.closeCallback = callback;
+        }),
+      };
+      const s = jest.fn();
+      const Monitor = RED.nodes.registerType.mock.calls[0][1];
+      Monitor.call(n, { cutoff: 82 });
+
+      let t = 0;
+      for (const p of [42, 46, 50]) {
+        t += 10000;
+        jest.setSystemTime(new Date(startTime + t));
+        n.inputCallback({ payload: p }, s, done);
+        if (withPredictTicks) jest.advanceTimersByTime(9999);
+      }
+      for (let i = 0; i < 21; i++) {
+        t += 20000;
+        jest.setSystemTime(new Date(startTime + t));
+        n.inputCallback({ payload: 50 }, s, done);
+      }
+      const kTrue = 2.0 / 3600;
+      for (let i = 1; i <= 20; i++) {
+        t += 20000;
+        jest.setSystemTime(new Date(startTime + t));
+        n.inputCallback(
+          { payload: 50 * Math.exp(-kTrue * i * 20) },
+          s,
+          done
+        );
+        jest.advanceTimersByTime(2500);
+      }
+      const schedLog = n.log.mock.calls.find(
+        ([msg]) => typeof msg === "string" && msg.startsWith("Scheduling one time OFF")
+      );
+      n.closeCallback();
+      expect(schedLog).toBeDefined();
+      const match = schedLog[0].match(/OFF,\s*([\d.]+)\s*\/\s*([\d.]+)\s*W/);
+      expect(match).not.toBeNull();
+      return { trigW: parseFloat(match[1]), refW: parseFloat(match[2]) };
+    };
+
+    nodeInit(RED);
+    const withoutTicks = runRamp(false);
+    const withTicks = runRamp(true);
+    // Predict-only ticks during the startup ramp must add zero inflation (was 55.5 W before fix)
+    expect(withTicks.refW).toBe(withoutTicks.refW);
+    expect(withTicks.trigW).toBe(withoutTicks.trigW);
+    expect(withTicks.refW).toBeLessThan(52);
+  });
+
+  it("should not trigger OFF from unmeasured scheduleUpdate extrapolation before rebound", () => {
+    nodeInit(RED);
+    const Monitor = RED.nodes.registerType.mock.calls[0][1];
+    Monitor.call(node, { cutoff: 85 });
+
+    let t = 0;
+    for (let i = 0; i < 15; i++) {
+      t += 20000;
+      jest.setSystemTime(new Date(startTime + t));
+      node.inputCallback({ payload: 50 }, send, done);
+    }
+    for (const p of [47.5, 45.0, 42.5, 40.5, 39.2, 39.2]) {
+      t += 20000;
+      jest.setSystemTime(new Date(startTime + t));
+      node.inputCallback({ payload: p }, send, done);
+      jest.advanceTimersByTime(19999);
+    }
+    t += 20000;
+    jest.setSystemTime(new Date(startTime + t));
+    node.inputCallback({ payload: 42.0 }, send, done);
+    jest.advanceTimersByTime(5000);
+
+    const offCalls = send.mock.calls.filter(
+      ([msgs]) => msgs[2] && msgs[2].payload === false
+    );
+    expect(offCalls).toHaveLength(0);
+
+    node.closeCallback();
+  });
+
+  it("should reset cleanly after startup surge (65 -> 30 W) and two-step PD (65 -> 45 -> 25 W)", () => {
+    // Case 1: Startup surge
+    nodeInit(RED);
+    let Monitor = RED.nodes.registerType.mock.calls[0][1];
+    Monitor.call(node, { cutoff: 85 });
+
+    let t = 0;
+    jest.setSystemTime(new Date(startTime + (t += 20000)));
+    node.inputCallback({ payload: 65 }, send, done);
+    for (let i = 0; i < 30; i++) {
+      jest.setSystemTime(new Date(startTime + (t += 20000)));
+      node.inputCallback({ payload: 30 }, send, done);
+    }
+    const kTrue = 1.5 / 3600;
+    for (let i = 1; i <= 40; i++) {
+      jest.setSystemTime(new Date(startTime + (t += 20000)));
+      node.inputCallback({ payload: 30 * Math.exp(-kTrue * i * 20) }, send, done);
+      jest.advanceTimersByTime(2500);
+    }
+    let schedLog = node.log.mock.calls.find(
+      ([msg]) => typeof msg === "string" && msg.startsWith("Scheduling one time OFF")
+    );
+    expect(schedLog).toBeDefined();
+    expect(parseFloat(schedLog[0].match(/OFF,\s*([\d.]+)/)[1])).toBeLessThanOrEqual(23.5);
+    node.closeCallback();
+
+    // Case 2: Two-step PD drop on a fresh node instance
+    const node2 = {
+      log: jest.fn(),
+      status: jest.fn(),
+      send: jest.fn(),
+      on: jest.fn((event, callback) => {
+        if (event === "input") node2.inputCallback = callback;
+        else if (event === "close") node2.closeCallback = callback;
+      }),
+    };
+    const send2 = jest.fn();
+    Monitor.call(node2, { cutoff: 85 });
+    for (let i = 0; i < 20; i++) {
+      jest.setSystemTime(new Date(startTime + (t += 20000)));
+      node2.inputCallback({ payload: 65 }, send2, done);
+    }
+    jest.setSystemTime(new Date(startTime + (t += 20000)));
+    node2.inputCallback({ payload: 45 }, send2, done);
+    for (let i = 0; i < 30; i++) {
+      jest.setSystemTime(new Date(startTime + (t += 20000)));
+      node2.inputCallback({ payload: 25 }, send2, done);
+    }
+    for (let i = 1; i <= 40; i++) {
+      jest.setSystemTime(new Date(startTime + (t += 20000)));
+      node2.inputCallback({ payload: 25 * Math.exp(-kTrue * i * 20) }, send2, done);
+      jest.advanceTimersByTime(2500);
+    }
+    schedLog = node2.log.mock.calls.find(
+      ([msg]) => typeof msg === "string" && msg.startsWith("Scheduling one time OFF")
+    );
+    expect(schedLog).toBeDefined();
+    expect(parseFloat(schedLog[0].match(/OFF,\s*([\d.]+)/)[1])).toBeLessThanOrEqual(19.5);
+    node2.closeCallback();
+  });
+
+  it("should include topics on OFF outputs, retain OFF sent status on <0.05 W, guard null msg, halt on clock jump, and clear status on close", () => {
+    nodeInit(RED);
+    const Monitor = RED.nodes.registerType.mock.calls[0][1];
+    Monitor.call(node, { cutoff: 82 });
+
+    // Null/undefined msg safely emits Bad input value
+    node.inputCallback(null, send, done);
+    expect(node.status).toHaveBeenCalledWith({
+      fill: "red",
+      shape: "dot",
+      text: "Bad input value",
+    });
+
+    // Backward clock jump halts scheduleUpdate predict ticks
+    let t = 60000;
+    jest.setSystemTime(new Date(startTime + t));
+    node.inputCallback({ payload: 50 }, send, done);
+    const callsBeforeJump = send.mock.calls.length;
+    jest.setSystemTime(new Date(startTime + t - 10000));
+    jest.advanceTimersByTime(20000);
+    expect(send.mock.calls.length).toBe(callsBeforeJump);
+
+    // Trigger OFF cleanly and verify optimistic-zero topics
+    for (let i = 0; i < 15; i++) {
+      t += 20000;
+      jest.setSystemTime(new Date(startTime + t));
+      node.inputCallback({ payload: 50 }, send, done);
+    }
+    const kTrue = 2.5 / 3600;
+    for (let i = 1; i <= 25; i++) {
+      t += 20000;
+      jest.setSystemTime(new Date(startTime + t));
+      node.inputCallback({ payload: 50 * Math.exp(-kTrue * i * 20) }, send, done);
+      jest.advanceTimersByTime(2500);
+      if (send.mock.calls.some(([m]) => m[2] && m[2].payload === false)) break;
+    }
+    const offMsgTuple = send.mock.calls.find(
+      ([msgs]) => msgs[2] && msgs[2].payload === false
+    )[0];
+    expect(offMsgTuple[0]).toEqual({ payload: 0, topic: "value" });
+    expect(offMsgTuple[1]).toEqual({ payload: 0, topic: "rate" });
+    expect(offMsgTuple[2]).toEqual({ payload: false });
+
+    // Post-OFF tiny standby (0.03 W) keeps blue "OFF sent" status instead of "No input"
+    t += 20000;
+    jest.setSystemTime(new Date(startTime + t));
+    node.inputCallback({ payload: 0.03 }, send, done);
+    const standbyStatus =
+      node.status.mock.calls[node.status.mock.calls.length - 1][0];
+    expect(standbyStatus.fill).toBe("blue");
+    expect(standbyStatus.shape).toBe("dot");
+    expect(standbyStatus.text).toContain("OFF sent");
+
+    // close clears Node-RED status
+    node.closeCallback();
+    expect(node.status).toHaveBeenLastCalledWith({});
   });
 });

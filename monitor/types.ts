@@ -18,7 +18,7 @@ export type Props = {
   inDecay: boolean;
   /** Consecutive corrected samples with kZ >= waldTriggerZ */
   waldStreak: number;
-  /** Consecutive corrected samples with kZ <= 0 after entering decay */
+  /** Consecutive corrected samples with kZ <= 0 */
   flatStreak: number;
   /** Total Ws */
   energy: number;
