@@ -3,8 +3,16 @@
   "version": "1.0.7",
   "description": "Node-RED custom node for monitoring and optimizing battery charging. Charge your bike and power bank up to 85%.",
   "repository": {
-    "url": "git+ssh://git@github.com/bendenoz/node-red-contrib-smartcharge-monitor.git"
+    "type": "git",
+    "url": "git+https://github.com/bendenoz/node-red-contrib-smartcharge-monitor.git"
   },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "dist/",
+    "examples/"
+  ],
   "author": "Benjamin Denozière <benjamin@denoziere.net>",
   "keywords": [
     "node-red"
@@ -13,7 +21,7 @@
     "nodes": {
       "monitor": "dist/monitor/monitor.js"
     },
-    "version": ">=0.19.5"
+    "version": ">=1.0.0"
   },
   "devDependencies": {
     "@babel/cli": "^7.23.0",
@@ -35,7 +43,7 @@
   "scripts": {
     "build": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\" && babel monitor -d dist/monitor/ --ignore \"**/*.test.js,**/*.spec.js\" && node -e \"require('fs').copyFileSync('monitor/monitor.html', 'dist/monitor/monitor.html')\"",
     "prepack": "npm run build",
-    "prepublishOnly": "npm test && npm run build",
+    "prepublishOnly": "npm test",
     "test": "jest"
   }
 }

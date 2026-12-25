@@ -6,6 +6,8 @@
       peakCharge: 80,
       pwrStdev: 0.15,
     };
+    const ADVANCED_KEYS = ["chargerEfficiency", "peakCharge", "pwrStdev"];
+    let editingNodeId = null;
 
     function isBlank(raw) {
       return (
@@ -26,7 +28,30 @@
       return Number.isFinite(n) ? n : NaN;
     }
 
-    RED.nodes.registerType("smartcharge-monitor", {
+    function readFieldValue(node, key) {
+      if (
+        node &&
+        node.id !== undefined &&
+        node.id === editingNodeId &&
+        $(`#node-input-${key}`).length
+      ) {
+        return $(`#node-input-${key}`).val();
+      }
+      return node ? node[key] : undefined;
+    }
+
+    function effectivePeak(rawPeak) {
+      const parsedPeak = parseNum(rawPeak);
+      return Number.isFinite(parsedPeak) && parsedPeak >= 0 && parsedPeak < 100
+        ? parsedPeak
+        : DEFAULTS.peakCharge;
+    }
+
+    function defaultCutoffFor(peak) {
+      return Math.max(DEFAULTS.cutoff, Math.min(100, peak + 5));
+    }
+
+    const nodeDef = {
       category: "function",
       color: "#a6bbcf",
       defaults: {
@@ -36,14 +61,7 @@
           validate: function (v) {
             if (isBlank(v)) return true;
             const n = parseNum(v);
-            const rawPeak = $("#node-input-peakCharge").length
-              ? $("#node-input-peakCharge").val()
-              : this && this.peakCharge;
-            const parsedPeak = parseNum(rawPeak);
-            const p =
-              Number.isFinite(parsedPeak) && parsedPeak >= 0 && parsedPeak < 100
-                ? parsedPeak
-                : DEFAULTS.peakCharge;
+            const p = effectivePeak(readFieldValue(this, "peakCharge"));
             return Number.isFinite(n) && n > p && n <= 100;
           },
         },
@@ -60,15 +78,13 @@
           validate: function (v) {
             if (isBlank(v)) return true;
             const n = parseNum(v);
-            const rawCutoff = $("#node-input-cutoff").length
-              ? $("#node-input-cutoff").val()
-              : this && this.cutoff;
+            const rawCutoff = readFieldValue(this, "cutoff");
             const c = parseNum(rawCutoff);
             return (
               Number.isFinite(n) &&
               n >= 0 &&
               n < 100 &&
-              (!Number.isFinite(c) || c > 100 || n < c)
+              (!Number.isFinite(c) || c <= 0 || c > 100 || n < c)
             );
           },
         },
@@ -77,7 +93,7 @@
           validate: function (v) {
             if (isBlank(v)) return true;
             const n = parseNum(v);
-            return Number.isFinite(n) && n > 0;
+            return Number.isFinite(n) && n > 0 && n <= 1e6;
           },
         },
       },
@@ -93,25 +109,49 @@
         return this.name || "smartcharge-monitor";
       },
       oneditprepare: function () {
-        Object.keys(DEFAULTS).forEach((key) => {
+        editingNodeId = this.id;
+
+        ADVANCED_KEYS.forEach((key) => {
           const el = $(`#node-input-${key}`);
           if (el.length && isBlank(el.val())) {
             el.val(String(DEFAULTS[key]));
           }
         });
 
-        $("#btn-smartcharge-toggle-advanced-settings").on("click", function () {
-          $("#smartcharge-advanced-settings").toggle();
-          if ($("#smartcharge-advanced-settings").is(":visible")) {
-            $(this).text("Hide Advanced Settings");
+        const cutoffEl = $("#node-input-cutoff");
+        if (cutoffEl.length && isBlank(cutoffEl.val())) {
+          const peak = effectivePeak($("#node-input-peakCharge").val());
+          cutoffEl.val(String(defaultCutoffFor(peak)));
+        }
+
+        const hasInvalidAdvanced = ADVANCED_KEYS.some((key) => {
+          const el = $(`#node-input-${key}`);
+          const val = el.length ? el.val() : this[key];
+          return !nodeDef.defaults[key].validate.call(this, val);
+        });
+
+        const advancedSection = $("#smartcharge-advanced-settings");
+        const toggleBtn = $("#btn-smartcharge-toggle-advanced-settings");
+        if (hasInvalidAdvanced) {
+          advancedSection.show();
+          toggleBtn.text("Hide Advanced Settings").attr("aria-expanded", "true");
+        } else {
+          advancedSection.hide();
+          toggleBtn.text("Show Advanced Settings").attr("aria-expanded", "false");
+        }
+
+        toggleBtn.on("click", function () {
+          advancedSection.toggle();
+          if (advancedSection.is(":visible")) {
+            $(this).text("Hide Advanced Settings").attr("aria-expanded", "true");
           } else {
-            $(this).text("Show Advanced Settings");
+            $(this).text("Show Advanced Settings").attr("aria-expanded", "false");
           }
         });
 
         let syncingFields = false;
-        $("#node-input-cutoff").on("change input", function () {
-          if (syncingFields) return;
+        $("#node-input-cutoff").on("input", function () {
+          if (syncingFields || $(this).attr("skipValidation")) return;
           syncingFields = true;
           try {
             $("#node-input-peakCharge").trigger("change");
@@ -119,8 +159,8 @@
             syncingFields = false;
           }
         });
-        $("#node-input-peakCharge").on("change input", function () {
-          if (syncingFields) return;
+        $("#node-input-peakCharge").on("input", function () {
+          if (syncingFields || $(this).attr("skipValidation")) return;
           syncingFields = true;
           try {
             $("#node-input-cutoff").trigger("change");
@@ -129,13 +169,23 @@
           }
         });
       },
-    });
+      oneditsave: function () {
+        editingNodeId = null;
+      },
+      oneditcancel: function () {
+        editingNodeId = null;
+      },
+      oneditdelete: function () {
+        editingNodeId = null;
+      },
+    };
+    RED.nodes.registerType("smartcharge-monitor", nodeDef);
   })();
 </script>
 
 <script type="text/html" data-template-name="smartcharge-monitor">
   <div class="form-row">
-    <label for="node-input-cutoff">Target charge (82% - 90%)</label>
+    <label for="node-input-cutoff">Target charge (%)</label>
     <input type="text" id="node-input-cutoff" placeholder="85" />
   </div>
   <div class="form-row">
@@ -147,6 +197,8 @@
       type="button"
       id="btn-smartcharge-toggle-advanced-settings"
       class="red-ui-button red-ui-button-small editor-button editor-button-small"
+      aria-expanded="false"
+      aria-controls="smartcharge-advanced-settings"
     >
       Show Advanced Settings
     </button>
@@ -158,14 +210,15 @@
       <input type="text" id="node-input-chargerEfficiency" placeholder="0.72" />
     </div>
     <div class="form-row">
-      <label for="node-input-peakCharge">Peak Charge</label>
+      <label for="node-input-peakCharge">Peak Charge (%)</label>
       <input type="text" id="node-input-peakCharge" placeholder="80" />
     </div>
     <div class="form-row">
       <label for="node-input-pwrStdev">Power Uncertainty (W)</label>
       <input type="text" id="node-input-pwrStdev" placeholder="0.15" />
     </div>
-    <div class="form-row">
+    <div class="form-tips">
+      Recommended target charge is <code>82–90%</code> (must be greater than Peak Charge).
       Default <code>0.15 W</code> suits <code>2–100 W</code> smart plugs; increase for high-wattage loads with coarse reporting jitter.
       For peak charge details see
       <a
@@ -173,7 +226,7 @@
         target="_blank"
         rel="noopener noreferrer"
         >Battery University Article</a
-      >
+      >.
     </div>
   </div>
 </script>
@@ -187,7 +240,11 @@
   <h3>Inputs</h3>
   <dl class="message-properties">
     <dt>payload <span class="property-type">number</span></dt>
-    <dd>The power from the battery charger.</dd>
+    <dd>
+      Charger power in Watts (<code>&gt;= 0</code>). Sending <code>0</code>
+      signals Stop (end of charge); the next reading <code>&gt; 0</code> starts
+      a new charge cycle and resets accumulated energy.
+    </dd>
   </dl>
 
   <h3>Outputs</h3>
@@ -197,6 +254,8 @@
       <dl class="message-properties">
         <dt>payload <span class="property-type">number</span></dt>
         <dd>The current power being used to charge the battery, in Watts.</dd>
+        <dt>topic <span class="property-type">string</span></dt>
+        <dd>Always <code>"value"</code>.</dd>
       </dl>
     </li>
     <li>
@@ -204,6 +263,8 @@
       <dl class="message-properties">
         <dt>payload <span class="property-type">number</span></dt>
         <dd>The rate of change of the charging power, in Watts per hour (W/h).</dd>
+        <dt>topic <span class="property-type">string</span></dt>
+        <dd>Always <code>"rate"</code>.</dd>
       </dl>
     </li>
     <li>
@@ -216,6 +277,34 @@
       </dl>
     </li>
   </ol>
+
+  <h3>Configuration</h3>
+  <dl class="message-properties">
+    <dt>Target charge (%) <span class="property-type">number</span></dt>
+    <dd>
+      Target state of charge to trigger OFF (default <code>85</code>,
+      recommended <code>82–90%</code>). Must be greater than Peak Charge and
+      <code>&lt;= 100</code>.
+    </dd>
+    <dt>Charger Efficiency <span class="property-type">number</span></dt>
+    <dd>
+      Fraction of wall power entering the battery (default <code>0.72</code>,
+      valid range <code>(0, 1]</code>). Located under Show Advanced Settings.
+    </dd>
+    <dt>Peak Charge (%) <span class="property-type">number</span></dt>
+    <dd>
+      Estimated state of charge where constant-current transitions to
+      constant-voltage taper (default <code>80</code>, valid range
+      <code>[0, 100)</code> and less than Target charge). Located under Show
+      Advanced Settings.
+    </dd>
+    <dt>Power Uncertainty (W) <span class="property-type">number</span></dt>
+    <dd>
+      Smart-plug measurement noise standard deviation in Watts (default
+      <code>0.15</code>, valid range <code>(0, 1000000]</code>). Located under
+      Show Advanced Settings.
+    </dd>
+  </dl>
 
   <h3>Details</h3>
   <p>
