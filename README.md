@@ -10,7 +10,7 @@ The idea is to prevent overcharging, extend battery life, and minimize energy wa
 **Requirements:** A connected power plug with power reading capability.  
 **Tested With:** Primarily tested with the [Meross smart plug](https://flows.nodered.org/node/node-red-contrib-meross) (MSS310 / MSS315), but should be compatible with other smart plugs that support power monitoring.
 
-> ⚠️ Multi-cell batteries (e.g., those in electric bikes, scooters, and drones) should still be fully charged every few weeks or months to ensure proper cell balancing by the <span title="Battery Management System">BMS</span>. Additionally, this node will usually not work on smartphones unless they are switched off, as the phone's operating system consumption interferes with the power readings.
+> ⚠️ Multi-cell batteries (e.g., those in electric bikes, scooters, and drones) should still be fully charged every few weeks or months to ensure proper cell balancing by the <span title="Battery Management System">BMS</span>.
 
 ## 📦 Installation
 
@@ -24,7 +24,7 @@ npm install @bendenoz/node-red-smartcharge-monitor
 
 1. Drag the `smartcharge-monitor` node into your Node-RED flow.
 2. Configure the node with the desired parameters, such as cutoff charge percentage.
-3. Set up an inject timer at 20-second intervals to retrieve the power from your charger, and feed the numerical power data into the node's input.
+3. Set up an inject timer at 20-second intervals to retrieve the power from your charger, and feed numerical power in **Watts (`>= 0`)** into the node's input. If your smart plug reports milliwatts (such as Meross), divide by `1000` first (see `examples/Meross.json`). Sending `0 W` signals Stop and resets the cycle on the next reading `> 0`.
 4. Connect the third output of the node to the OFF command of your connected power plug.
 5. Optionally use the first and second outputs to plot the charging power and rate of change for a detailed view of the charging process.
 
@@ -38,16 +38,16 @@ Below is an example flow demonstrating how to integrate the smartcharge-monitor 
 
 ## Configuration
 
-- **Target charge (`cutoff`)**: The target charge percentage to stop charging (default `85%`; valid range `> Peak Charge` up to `100%`). You can go down to `~82–83%`, though tight cutoffs are more sensitive to load fluctuations.
-- **Charger Efficiency**: Specifies the efficiency of the charger (default `0.72`). Used only to estimate total delivered `Wh` in the node status.
-- **Peak Charge**: Defines the battery state of charge where the constant-voltage (CV) exponential decay phase begins (default `80%`).
-- **Power Uncertainty (`pwrStdev`)**: Expected power reading noise standard deviation in Watts (default `0.15 W`, suited for `2–100 W` smart plugs; increase for high-wattage chargers with coarse reporting jitter).
+- **Target charge (`cutoff`)**: The target charge percentage to stop charging (default `85%`; valid range `(Peak Charge, 100]`). You can go down to `~82–83%`, though tight cutoffs are more sensitive to load fluctuations.
+- **Charger Efficiency** *(under **Show Advanced Settings**)*: Specifies the efficiency of the charger (default `0.72`; valid range `(0, 1]`). Used only to estimate total delivered `Wh` in the node status.
+- **Peak Charge** *(under **Show Advanced Settings**)*: Defines the battery state of charge where the constant-voltage (CV) exponential decay phase begins (default `80%`; valid range `[0, 100)` and `< cutoff`).
+- **Power Uncertainty (`pwrStdev`)** *(under **Show Advanced Settings**)*: Expected power reading noise standard deviation in Watts (default `0.15 W`; valid range `(0, 1000000]`). Suited for `2–100 W` smart plugs; increase for high-wattage chargers with coarse reporting jitter.
 
 ## How It Works
 
 The `smartcharge-monitor` node uses a **2-mode Interacting Multiple Model (IMM) Kalman filter** (combining a steady-state slow mode and a transition fast mode with continuous-time Markov mixing) to track both charging power and the exponential decay rate during the constant-voltage saturation phase.
 
-Once statistically significant decay is confirmed via a **one-sided Wald test** (`k_Z >= 3` across consecutive measurements) and smoothed power drops below the target fraction of the active charging plateau, the node emits a single-shot `false` OFF trigger on Output 3 and latches until the plug reports `0 W`.
+Once statistically significant decay is confirmed via a **one-sided Wald test** (`k_Z >= 3` across consecutive measurements) and smoothed power drops below the target fraction of the active charging plateau, the node waits for a **2-second OFF debounce delay** (cancelled if `0 W` arrives during that window). If charging has not stopped, it emits optimistic `0` payloads on Outputs 1 (`topic: "value"`) and 2 (`topic: "rate"`), emits a single-shot `false` OFF trigger on Output 3, and latches until the plug reports `0 W`.
 
 > 💡 For devices running an operating system (smartphones, tablets, smartwatches), turning the device off while charging is recommended so OS wake-ups and thermal throttling do not interfere with wall-power readings.
 
@@ -59,7 +59,7 @@ Contributions are welcome! Please open an issue or submit a pull request on [Git
 
 Real-world `timestamp,value` CSV traces (Unix timestamp in milliseconds, power in Watts) help validate and tune detection across chargers:
 
-1. Tap your Watt input before `smartcharge-monitor` into a `function` + `file` node appending `` `${Date.now()},${msg.payload}` `` lines to a `.csv` file (starting and ending with `0 W`).
+1. Create a `.csv` file with the header row `timestamp,value`, then tap your Watt input before `smartcharge-monitor` into a `function` + `file` node appending `` `${Date.now()},${msg.payload}` `` lines (starting and ending with `0 W`).
 2. Open a GitHub Issue attaching the CSV along with your charger rating (W), smart plug model and polling interval, configured `cutoff`, and (if available) actual device/BMS SoC `%` when OFF triggered.
 
 ## License
