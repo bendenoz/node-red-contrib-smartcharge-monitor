@@ -1,6 +1,6 @@
 "use strict";
 
-const { KalmanFilter } = require("./kalman-filter");
+const { KalmanFilter, sanitizeCovariance } = require("./kalman-filter");
 
 const DEFAULT_TAU_SLOW = 4000; // s (~66.7 min, p11 ~ 0.995 at dt = 20 s)
 const DEFAULT_TAU_FAST = 260; // s (~4.3 min, p22 ~ 0.926 at dt = 20 s)
@@ -190,19 +190,9 @@ class IMMFilter {
           mixedCov[1][1] += w[i] * (Pi_cov[1][1] + d1 * d1);
         }
 
-        // Enforce symmetry, Cauchy-Schwarz, and avoid subnormal (< 1e-150) underflow in p * p
-        mixedCov[0][0] = mixedCov[0][0] >= 1e-150 ? mixedCov[0][0] : 0;
-        mixedCov[1][1] = mixedCov[1][1] >= 1e-150 ? mixedCov[1][1] : 0;
-        const maxOff = Math.sqrt(mixedCov[0][0] * mixedCov[1][1]);
-        let symOff = 0.5 * (mixedCov[0][1] + mixedCov[1][0]);
-        if (Math.abs(symOff) > maxOff) {
-          symOff = symOff < 0 ? -maxOff : maxOff;
-        }
-        mixedCov[0][1] = symOff;
-        mixedCov[1][0] = symOff;
-
+        const sanitized = sanitizeCovariance(mixedCov);
         mixedMeans.push(mixedMean);
-        mixedCovs.push(mixedCov);
+        mixedCovs.push(sanitized);
       }
 
       filters[0].setPreviousCorrected(mixedMeans[0], mixedCovs[0]);
@@ -267,6 +257,35 @@ class IMMFilter {
       this.mu[0] * valSlow + this.mu[1] * valFast,
       this.mu[0] * kSlow + this.mu[1] * kFast,
     ];
+  }
+
+  /**
+   * Fused [power, k] from the last corrected states (ignores predict-only extrapolation)
+   * @return {[number | null, number | null]}
+   */
+  correctedMean() {
+    const prevSlow = this.kfSlow.previousCorrected;
+    const prevFast = this.kfFast.previousCorrected;
+    if (!prevSlow || !prevFast) return [null, null];
+    return [
+      this.mu[0] * prevSlow.mean[0][0] + this.mu[1] * prevFast.mean[0][0],
+      this.mu[0] * prevSlow.mean[1][0] + this.mu[1] * prevFast.mean[1][0],
+    ];
+  }
+
+  /**
+   * Restore both mode filters' active state to their last corrected state
+   */
+  restoreCorrected() {
+    if (this.kfSlow.previousCorrected) {
+      this.kfSlow.state = this.kfSlow.previousCorrected;
+      this.kfSlow.stateTS = this.kfSlow.correctTS;
+    }
+    if (this.kfFast.previousCorrected) {
+      this.kfFast.state = this.kfFast.previousCorrected;
+      this.kfFast.stateTS = this.kfFast.correctTS;
+    }
+    this.stateTS = this.correctTS;
   }
 
   /**

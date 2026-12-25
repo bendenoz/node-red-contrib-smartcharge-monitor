@@ -1,7 +1,9 @@
 "use strict";
 
-const KalmanClass = require("kalman-filter/lib/kalman-filter");
-const StateType = require("kalman-filter/lib/state");
+const {
+  KalmanFilter: KalmanClass,
+  State: StateType,
+} = require("kalman-filter");
 const {
   subtract: sub,
   add,
@@ -10,7 +12,28 @@ const {
   invert,
 } = require("simple-linalg");
 
-require("kalman-filter"); // must be required to init default models
+/**
+ * Enforce symmetry, Cauchy-Schwarz inequality, finiteness, and avoid
+ * subnormal (< 1e-150) underflow in covariance checks (p * p).
+ * @param {number[][]} cov
+ * @return {number[][]}
+ */
+function sanitizeCovariance(cov) {
+  const p00 =
+    Number.isFinite(cov[0][0]) && cov[0][0] >= 1e-150 ? cov[0][0] : 0;
+  const p11 =
+    Number.isFinite(cov[1][1]) && cov[1][1] >= 1e-150 ? cov[1][1] : 0;
+  const maxOff = Math.sqrt(p00 * p11);
+  let off = 0.5 * (cov[0][1] + cov[1][0]);
+  if (!Number.isFinite(off)) off = 0;
+  if (Math.abs(off) > maxOff) {
+    off = off < 0 ? -maxOff : maxOff;
+  }
+  return [
+    [p00, off],
+    [off, p11],
+  ];
+}
 
 class KalmanFilter {
   /** @type {KalmanClass | undefined} */
@@ -94,8 +117,14 @@ class KalmanFilter {
           dimension: 2,
           init: {
             mean: [[initValue], [0]],
-            // Initial P
-            covariance: [100 ** 2, /* (this.kStdev / 10) *  */ 1e-3 ** 2],
+            // Initial P: match measurement variance so the next sample can reset if needed
+            covariance: (() => {
+              const initCov = sanitizeCovariance([
+                [this.pwrStdev ** 2, 0],
+                [0, 1e-3 ** 2],
+              ]);
+              return [initCov[0][0], initCov[1][1]];
+            })(),
             index: -1,
           },
           transition: ({ previousCorrected, timestep }) => {
@@ -172,7 +201,11 @@ class KalmanFilter {
       timestep,
       noiseFactor,
     });
-    this.state = predicted;
+    this.state = new StateType({
+      mean: predicted.mean,
+      covariance: sanitizeCovariance(predicted.covariance),
+      index: predicted.index,
+    });
     this.stateTS = Math.max(ts, this.correctTS);
   }
 
@@ -226,8 +259,8 @@ class KalmanFilter {
           : Number.NEGATIVE_INFINITY;
       corrected = new StateType({
         mean: this.state.mean,
-        covariance: this.state.covariance,
-        index: (this.state.index ?? 0) + 1,
+        covariance: sanitizeCovariance(this.state.covariance),
+        index: this.state.index,
       });
     } else {
       /**
@@ -243,28 +276,20 @@ class KalmanFilter {
       this.logL = Number.isFinite(logLikelihood)
         ? logLikelihood
         : Number.NEGATIVE_INFINITY;
-      this.nis = Number.isFinite(nis) ? nis : 0;
+      this.nis = Number.isFinite(nis)
+        ? nis
+        : nu === 0
+          ? 0
+          : Number.POSITIVE_INFINITY;
 
       corrected = this.kf.correct({
         predicted: this.state,
         observation: [value],
       });
 
-      // Enforce symmetry, Cauchy-Schwarz, and avoid subnormal (< 1e-150) underflow in p * p
-      const cov = corrected.covariance;
-      const p00 = cov[0][0] >= 1e-150 ? cov[0][0] : 0;
-      const p11 = cov[1][1] >= 1e-150 ? cov[1][1] : 0;
-      const maxOff = Math.sqrt(p00 * p11);
-      let off = 0.5 * (cov[0][1] + cov[1][0]);
-      if (Math.abs(off) > maxOff) {
-        off = off < 0 ? -maxOff : maxOff;
-      }
       corrected = new StateType({
         mean: corrected.mean,
-        covariance: [
-          [p00, off],
-          [off, p11],
-        ],
+        covariance: sanitizeCovariance(corrected.covariance),
         index: corrected.index,
       });
     }
@@ -285,4 +310,5 @@ class KalmanFilter {
 
 module.exports = {
   KalmanFilter,
+  sanitizeCovariance,
 };

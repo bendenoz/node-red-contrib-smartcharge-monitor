@@ -370,4 +370,80 @@ describe("IMMFilter", () => {
     );
     expect(zAfter).toBeLessThan(zBefore);
   });
+
+  it("sanitizes covariance in predict() and !S_inv for pwrStdev = 0 and 1e-6 with mixed dt = 0", () => {
+    for (const pwrStdev of [0, 1e-6]) {
+      for (let trial = 0; trial < 30; trial++) {
+        const imm = new IMMFilter({ stdK: 0.77e-7, pwrStdev });
+        imm.init(25, 0);
+        let ts = 0;
+        for (let i = 0; i < 50; i++) {
+          ts += i % 5 === 0 ? 0 : 20000;
+          const v = 0.05 + ((i * 17 + trial * 13) % 50);
+          imm.step(v, ts);
+        }
+        const [val, k] = imm.mean();
+        expect(Number.isFinite(val)).toBe(true);
+        expect(Number.isFinite(k)).toBe(true);
+      }
+    }
+
+    const kf = new KalmanFilter(0.77e-7, 0);
+    kf.init(1e-70, 0);
+    for (let i = 1; i <= 10; i++) {
+      kf.predict(i * 1000);
+      kf.correct(1e-70, i * 1000);
+    }
+    const [val, k] = kf.mean();
+    expect(Number.isFinite(val)).toBe(true);
+    expect(Number.isFinite(k)).toBe(true);
+  });
+
+  it("supports correctedMean() and restoreCorrected() independently of predict()", () => {
+    const imm = new IMMFilter({ stdK: 0.77e-7, pwrStdev: 0.15 });
+    expect(imm.correctedMean()).toEqual([null, null]);
+
+    imm.init(50, 0);
+    for (let i = 1; i <= 5; i++) {
+      const ts = i * 20000;
+      imm.step(50 * Math.exp(-0.001 * (ts / 1000)), ts);
+    }
+    const correctedBefore = imm.mean();
+    expect(imm.correctedMean()[0]).toBeCloseTo(
+      /** @type {number} */ (correctedBefore[0]),
+      12
+    );
+
+    imm.predict(200000);
+    expect(imm.mean()[0]).not.toBeCloseTo(
+      /** @type {number} */ (correctedBefore[0]),
+      3
+    );
+    expect(imm.correctedMean()[0]).toBeCloseTo(
+      /** @type {number} */ (correctedBefore[0]),
+      12
+    );
+
+    imm.restoreCorrected();
+    expect(imm.mean()[0]).toBeCloseTo(
+      /** @type {number} */ (correctedBefore[0]),
+      12
+    );
+    expect(imm.stateTS).toBe(imm.correctTS);
+  });
+
+  it("clamps overflowed NIS to +Infinity for non-zero innovation", () => {
+    const kf = new KalmanFilter(0.77e-7, 0);
+    kf.init(10, 0);
+    kf.predict(1000);
+    // Tiny finite S (> 1e-150) paired with huge innovation overflows nu^2 / S to Infinity
+    if (!kf.state) throw new Error("Expected predicted state");
+    kf.state.covariance = [
+      [1e-149, 0],
+      [0, 0],
+    ];
+    kf.correct(1e200, 1000);
+    expect(kf.nis).toBe(Number.POSITIVE_INFINITY);
+    expect(kf.logL).toBe(Number.NEGATIVE_INFINITY);
+  });
 });

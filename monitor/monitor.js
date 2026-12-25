@@ -83,6 +83,7 @@ const nodeInit = (RED) => {
     /** @type {number} power standard deviation */
     const pwrStdev = parseConfigNumber(config.pwrStdev, 0.15, {
       minExclusive: 0,
+      maxInclusive: 1e6,
     });
 
     /** @type {import("./types").Props} */
@@ -149,8 +150,8 @@ const nodeInit = (RED) => {
           if (props.finishing) {
             node.log("Sending OFF");
             nodeSend([
-              { payload: 0 }, // optimistic zero
-              { payload: 0 },
+              { payload: 0, topic: "value" }, // optimistic zero
+              { payload: 0, topic: "rate" },
               { payload: false }, // OFF payload
             ]);
             props.finishing = false;
@@ -169,7 +170,8 @@ const nodeInit = (RED) => {
 
     const pushOut = (
       /** @type {number} */ now,
-      /** @type {(msg: NodeMessage | Array<NodeMessage | NodeMessage[] | null>) => void} */ nodeSend
+      /** @type {(msg: NodeMessage | Array<NodeMessage | NodeMessage[] | null>) => void} */ nodeSend,
+      isPredict = false
     ) => {
       const [val, k] = getFused();
       if (val === null || k === null) return;
@@ -185,36 +187,37 @@ const nodeInit = (RED) => {
 
       const kZ = props.imm.kZScore(w);
       const hasDecay = kZ >= waldYellowZ;
-      // Retain peak power observed while not in decay
-      if (k * 3600 < w) props.maxPwr = Math.max(props.maxPwr, val);
-      if (!props.inDecay) props.localPeak = Math.max(props.localPeak, val);
+      if (!isPredict) {
+        // Retain peak power observed while not in decay (corrected measurements only)
+        if (k * 3600 < w) props.maxPwr = Math.max(props.maxPwr, val);
+        if (!props.inDecay) props.localPeak = Math.max(props.localPeak, val);
+      }
 
-      if (val < 0.05) {
+      const dispAccel = -k * 3600 || 0;
+      let dir = "→";
+      if (dispAccel < -1) dir = "↓";
+      else if (dispAccel < -0.5) dir = "↘";
+      if (dispAccel > 1) dir = "↑";
+      else if (dispAccel > 0.5) dir = "↗";
+
+      if (props.offSent) {
+        node.status({
+          fill: "blue",
+          shape: "dot",
+          text: `${dir} ${val.toFixed(2)} W - OFF sent (${nrg.toFixed(1)} Wh)`,
+        });
+      } else if (val < 0.05) {
         node.status({
           fill: "red",
           shape: "ring",
-          text: `No input - last ${nrg.toFixed(1)}  Wh`,
+          text: `No input - last ${nrg.toFixed(1)} Wh`,
         });
       } else {
-        const dispAccel = -k * 3600 || 0;
-        let dir = "→";
-        if (dispAccel < -1) dir = "↓";
-        else if (dispAccel < -0.5) dir = "↘";
-        if (dispAccel > 1) dir = "↑";
-        else if (dispAccel > 0.5) dir = "↗";
-        if (props.offSent) {
-          node.status({
-            fill: "blue",
-            shape: "dot",
-            text: `${dir} ${val.toFixed(2)} W - OFF sent (${nrg.toFixed(1)} Wh)`,
-          });
-        } else {
-          node.status({
-            fill: hasDecay ? "yellow" : "green",
-            shape: "ring",
-            text: `${dir} ${val.toFixed(2)} W - total ${nrg.toFixed(1)} Wh`,
-          });
-        }
+        node.status({
+          fill: hasDecay ? "yellow" : "green",
+          shape: "ring",
+          text: `${dir} ${val.toFixed(2)} W - total ${nrg.toFixed(1)} Wh`,
+        });
       }
 
       nodeSend([
@@ -234,26 +237,28 @@ const nodeInit = (RED) => {
       props.timeout = setTimeout(() => {
         props.timeout = null;
         const now = Date.now();
-        if (now - props.imm.correctTS >= maxPredictGapMs) {
+        const gapMs = now - props.imm.correctTS;
+        if (gapMs < 0 || gapMs >= maxPredictGapMs) {
           return;
         }
         props.imm.predict(now);
         const [predVal] = getFused();
         if (predVal !== null && predVal <= 0) {
+          props.imm.restoreCorrected();
           return;
         }
-        pushOut(now, nodeSend);
-        if (!evalTrigger(nodeSend) && !props.offSent) scheduleUpdate(nodeSend);
+        pushOut(now, nodeSend, true);
+        if (!props.offSent) scheduleUpdate(nodeSend);
       }, timeout);
     };
 
     node.on("input", (msg, send, done) => {
-      const rawPayload = msg.payload;
+      const rawPayload = msg && typeof msg === "object" ? msg.payload : undefined;
       const isNumericInput =
         typeof rawPayload === "number" ||
         (typeof rawPayload === "string" && rawPayload.trim() !== "");
       const pv = isNumericInput ? Number(rawPayload) : NaN;
-      const isValidPv = Number.isFinite(pv) && pv >= 0;
+      const isValidPv = Number.isFinite(pv) && pv >= 0 && pv <= 1e9;
 
       if (props.finishing) {
         if (isValidPv && pv === 0) {
@@ -301,12 +306,15 @@ const nodeInit = (RED) => {
           if (done) done();
         };
 
-        const [prevVal] = props.imm.mean();
+        const [prevVal] = props.imm.correctedMean();
 
         // Check for reset conditions
 
         // first detect start or stop
-        if (prevVal === null || (prevVal + pv && !(prevVal * pv))) {
+        const wasIdle = prevVal === null || prevVal <= 0;
+        const isStart = wasIdle && pv > 0;
+        const isStop = !wasIdle && pv === 0;
+        if (prevVal === null || isStart || isStop) {
           if (pv) {
             node.log("Start detected");
             props.energy = 0;
@@ -345,7 +353,7 @@ const nodeInit = (RED) => {
         } else {
           props.flatStreak += 1;
           if (props.inDecay && props.flatStreak >= minFlatSamples && curVal !== null) {
-            props.localPeak = curVal;
+            props.localPeak = Math.max(0, curVal);
             props.inDecay = false;
             props.flatStreak = 0;
           }
@@ -369,6 +377,7 @@ const nodeInit = (RED) => {
         clearTimeout(props.finishTimeout);
         props.finishTimeout = null;
       }
+      node.status({});
       props = initProps(Date.now());
     });
   }
