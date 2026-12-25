@@ -78,9 +78,10 @@
         "type": "smartcharge-monitor",
         "z": "6f7d7db989e06695",
         "name": "",
-        "stddev": 0.05,
-        "timestep": 20,
-        "cutoff": "83",
+        "cutoff": "85",
+        "chargerEfficiency": "0.72",
+        "peakCharge": "80",
+        "pwrStdev": "0.15",
         "x": 1460,
         "y": 640,
         "wires": [

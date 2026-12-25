@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - 'release/**'
   pull_request:
 
 permissions:
@@ -14,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node-version: [20, 22]
+        node-version: [20, 22, 24]
 
     steps:
       - uses: actions/checkout@v4
@@ -33,6 +34,62 @@ jobs:
           test -f dist/monitor/monitor.html
           test -f dist/monitor/imm-filter.js
           test -f dist/monitor/kalman-filter.js
-          test ! -f dist/monitor/types.ts
-          test ! -f dist/monitor/monitor.test.js
-          node -e "const fn = require('./dist/monitor/monitor.js'); if (typeof fn !== 'function') throw new Error('Expected node initializer function');"
+          test -f LICENSE
+          test -f examples/Meross.json
+          test -z "$(find dist/monitor -type f \( -name '*.test.js' -o -name '*.spec.js' -o -name '*.ts' \))"
+          node -e "
+            const assert = require('assert');
+            const nodeInit = require('./dist/monitor/monitor.js');
+            assert.strictEqual(typeof nodeInit, 'function', 'Expected node initializer function');
+            let Ctor;
+            const RED = {
+              nodes: {
+                registerType: (name, ctor) => {
+                  assert.strictEqual(name, 'smartcharge-monitor');
+                  Ctor = ctor;
+                },
+                createNode: () => {},
+              },
+            };
+            nodeInit(RED);
+            const handlers = {};
+            const logs = [];
+            let sendCalls = 0;
+            let doneCalls = 0;
+            const fakeNode = {
+              log: (m) => logs.push(m),
+              status: () => {},
+              send: () => { sendCalls += 1; },
+              on: (evt, cb) => { handlers[evt] = cb; },
+            };
+            Ctor.call(fakeNode, {});
+            handlers.input({ payload: 50 }, () => { sendCalls += 1; }, () => { doneCalls += 1; });
+            assert.ok(logs.includes('Start detected'), 'Expected Start detected log');
+            assert.ok(sendCalls > 0, 'Expected send to be called');
+            assert.strictEqual(doneCalls, 1, 'Expected done to be called once');
+            handlers.close();
+          "
+          npm pack --dry-run --ignore-scripts --json | node -e "
+            const assert = require('assert');
+            const fs = require('fs');
+            const parsed = JSON.parse(fs.readFileSync(0, 'utf8'));
+            const pkg = Array.isArray(parsed) ? parsed[0] : Object.values(parsed)[0];
+            assert.ok(pkg && Array.isArray(pkg.files), 'Unexpected npm pack --json output');
+            const paths = pkg.files.map((f) => f.path);
+            for (const req of [
+              'LICENSE',
+              'README.md',
+              'package.json',
+              'dist/monitor/monitor.js',
+              'dist/monitor/monitor.html',
+              'examples/Meross.json',
+            ]) {
+              assert.ok(paths.includes(req), 'Missing from tarball: ' + req);
+            }
+            for (const p of paths) {
+              for (const banned of ['monitor/', 'fixtures/', 'images/', '.github/']) {
+                assert.ok(!p.startsWith(banned), 'Unexpected path in tarball: ' + p);
+              }
+            }
+            console.log('Tarball OK (' + paths.length + ' files):', paths.join(', '));
+          "
